@@ -590,6 +590,7 @@
                 # it - often one that was trimmed - so its share goes where it's
                 # used.
                 $want = @{}
+                $needsRoom = @{}   # pid -> paging hard at its ceiling: the allowance does not hold it down
                 foreach ($id in $allow.Keys) {
                     $l  = if ($state.Learned.ContainsKey($id)) { [double]$state.Learned[$id] } else { $allow[$id] }
                     $ws = [double]$byId[$id].WorkingSet
@@ -607,20 +608,38 @@
                         }
                     }
                     $want[$id] = $l
+                    # Raised in the last ten minutes: it stops paging because it
+                    # has the room, so it keeps the room rather than being scaled
+                    # back into the budget on the next pass and paging again.
+                    if ($state.RaisedAt.ContainsKey($id) -and ($now - $state.RaisedAt[$id]).TotalMinutes -lt 10) { $needsRoom[$id] = $true }
                 }
 
                 # An app's processes share its allowance by what they want, so
                 # one that needs room takes it from siblings that don't - a share
                 # by how much each holds would pin a capped process to its cap.
                 # The "any other app" allowance is each process's own.
+                #
+                # A process paging hard against its ceiling gets the room it
+                # asked for, over the allowance if need be: squeezing it frees
+                # nothing and costs CPU on every page it touches. Scaling it back
+                # into the budget, or clamping it to the "any other app" line,
+                # pinned it there for good - an app of forty processes, each at
+                # the 16 MB floor, already over its 256 MB budget, kept a busy
+                # server at 16 MB paging 300,000 times a second for hours while
+                # the caps "stepped back to 100%" (2026-12-05).
                 $scale = 1.0
                 if ($budget -gt 0) {
-                    $sum = [double](($want.Values | Measure-Object -Sum).Sum)
-                    if ($sum -gt $budget) { $scale = $budget / $sum }
+                    $sum = [double](($want.Keys | Where-Object { -not $needsRoom.ContainsKey($_) } | ForEach-Object { $want[$_] } | Measure-Object -Sum).Sum)
+                    $room = $budget - [double](($want.Keys | Where-Object { $needsRoom.ContainsKey($_) } | ForEach-Object { $want[$_] } | Measure-Object -Sum).Sum)
+                    if ($sum -gt 0 -and $sum -gt $room) { $scale = [math]::Max(0.0, $room) / $sum }
                 }
                 foreach ($id in $want.Keys) {
-                    $l = $want[$id] * $scale
-                    if ($budget -le 0) { $l = [math]::Min($allow[$id], $l) }
+                    if ($needsRoom.ContainsKey($id)) {
+                        $l = $want[$id]
+                    } else {
+                        $l = $want[$id] * $scale
+                        if ($budget -le 0) { $l = [math]::Min($allow[$id], $l) }
+                    }
                     $l = [math]::Max($floor, $l)
                     $state.Learned[$id] = $l
                     $wanted[$id] = [long]$l
@@ -792,14 +811,22 @@
                 $onScreen = $gamePid -gt 0 -and $ctx.IsGameForeground() -and -not $ctx.IsGameMinimized()
                 $pids     = [int[]]@()
                 if ($ca -and $ca.spareWhilePlaying) { $pids = $ctx.GetSoundPids() }
+                # The apps set to never and the protected ones (dwm, audio, the
+                # shell) are spared here too. Emptying every working set at once
+                # took them along: each came back paging in everything it had,
+                # the moment you returned (2026-12-05).
+                $never = @(@($ca.protect) + @($ca.never) | Where-Object { $_ })
                 if ($null -eq $pids) {
                     $ctx.LogDebug('idle sweep: could not tell what is playing sound - working sets left alone')
-                } elseif ($onScreen -or $pids.Count -gt 0) {
+                } elseif ($onScreen -or $pids.Count -gt 0 -or $never.Count -gt 0) {
                     $skipNames = @{}
                     $procs = @($ctx.GetSessionProcesses())
                     foreach ($p in $procs) { if ($pids -contains $p.Id) { $skipNames[$p.Name] = $true } }
                     foreach ($p in $procs) {
                         if ($p.Id -eq $gamePid -or $skipNames.ContainsKey($p.Name) -or $p.WorkingSet -lt 16MB) { continue }
+                        $spared = $false
+                        foreach ($pat in $never) { if ($p.Name -like $pat) { $spared = $true; break } }
+                        if ($spared) { continue }
                         [void]$ctx.TrimApp($p.Id)
                     }
                 } else {
