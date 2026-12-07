@@ -526,7 +526,12 @@ namespace ThreeDX.ModKit.Native
             int size = 1 << 20;
             for (int attempt = 0; attempt < 5; attempt++)
             {
-                IntPtr buf = Marshal.AllocHGlobal(size);
+                // A PC out of memory can't spare the buffer: an empty list
+                // skips the pass instead of throwing into the governor's tick
+                // ("Insufficient memory to continue", 2026-12-05).
+                IntPtr buf;
+                try { buf = Marshal.AllocHGlobal(size); }
+                catch (OutOfMemoryException) { return new ProcessEntry[0]; }
                 try
                 {
                     int needed;
@@ -925,40 +930,55 @@ namespace ThreeDX.ModKit.Native
             var pids = new HashSet<int>();
             Guid managerIid = typeof(IAudioSessionManager2).GUID;
             var enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorComObject();
+            IMMDeviceCollection devices = null;
             try
             {
-                IMMDeviceCollection devices;
                 if (enumerator.EnumAudioEndpoints(eAll, DEVICE_STATE_ACTIVE, out devices) != 0) return new int[0];
                 int deviceCount;
                 devices.GetCount(out deviceCount);
                 for (int d = 0; d < deviceCount; d++)
                 {
-                    IMMDevice device;
-                    if (devices.Item(d, out device) != 0) continue;
-                    object o;
-                    if (device.Activate(ref managerIid, CLSCTX_ALL, IntPtr.Zero, out o) != 0) continue;
-                    var manager = (IAudioSessionManager2)o;
-                    IAudioSessionEnumerator sessions;
-                    if (manager.GetSessionEnumerator(out sessions) != 0) continue;
-                    int sessionCount;
-                    sessions.GetCount(out sessionCount);
-                    for (int s = 0; s < sessionCount; s++)
+                    // Every object is released however its device ends - this
+                    // runs every few seconds for as long as 3dxGC runs, and the
+                    // early continues used to leave them for the finalizer.
+                    IMMDevice device = null;
+                    object o = null;
+                    IAudioSessionEnumerator sessions = null;
+                    try
                     {
-                        IAudioSessionControl2 session;
-                        if (sessions.GetSession(s, out session) != 0) continue;
-                        int state; uint pid;
-                        if (session.GetState(out state) == 0 && state == AudioSessionStateActive &&
-                            session.GetProcessId(out pid) == 0 && pid != 0)
-                            pids.Add((int)pid);
-                        Marshal.ReleaseComObject(session);
+                        if (devices.Item(d, out device) != 0) continue;
+                        if (device.Activate(ref managerIid, CLSCTX_ALL, IntPtr.Zero, out o) != 0) continue;
+                        var manager = (IAudioSessionManager2)o;
+                        if (manager.GetSessionEnumerator(out sessions) != 0) continue;
+                        int sessionCount;
+                        sessions.GetCount(out sessionCount);
+                        for (int s = 0; s < sessionCount; s++)
+                        {
+                            IAudioSessionControl2 session;
+                            if (sessions.GetSession(s, out session) != 0 || session == null) continue;
+                            try
+                            {
+                                int state; uint pid;
+                                if (session.GetState(out state) == 0 && state == AudioSessionStateActive &&
+                                    session.GetProcessId(out pid) == 0 && pid != 0)
+                                    pids.Add((int)pid);
+                            }
+                            finally { Marshal.ReleaseComObject(session); }
+                        }
                     }
-                    Marshal.ReleaseComObject(sessions);
-                    Marshal.ReleaseComObject(manager);
-                    Marshal.ReleaseComObject(device);
+                    finally
+                    {
+                        if (sessions != null) Marshal.ReleaseComObject(sessions);
+                        if (o != null && Marshal.IsComObject(o)) Marshal.ReleaseComObject(o);
+                        if (device != null) Marshal.ReleaseComObject(device);
+                    }
                 }
-                Marshal.ReleaseComObject(devices);
             }
-            finally { Marshal.ReleaseComObject(enumerator); }
+            finally
+            {
+                if (devices != null) Marshal.ReleaseComObject(devices);
+                Marshal.ReleaseComObject(enumerator);
+            }
             var result = new int[pids.Count];
             pids.CopyTo(result);
             return result;

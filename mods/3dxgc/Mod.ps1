@@ -70,8 +70,27 @@
             LastGameTrim     = $null # { BeforeMB; AfterMB } of the game's last trim
             PeriodicSeconds  = 0     # current periodic interval, stretched while trims don't stick
             PeriodicFrom     = [datetime]::MinValue
+            IdleArmed        = $true  # one idle trim per spell away
+            FaultLoggedAt    = @{}    # error text -> when it was last logged
             StartedAt        = Get-Date
         }
+
+        # One part of the tick failing must not stop the rest: a throw in the
+        # cap pass used to end the whole tick, so trims, the idle sweep and
+        # leak watch all stopped with it - 1,396 times on 2026-12-06 alone.
+        # The same fault is logged once every ten minutes, not every tick.
+        $noteFault = {
+            param([string]$part, $err)
+            $msg  = "$part failed: $($err.Exception.Message)"
+            # Numbers left out of the key, so a fault quoting a growing value
+            # is still one fault.
+            $key  = $msg -replace '\d[\d.,]*(E[+-]?\d+)?', '#'
+            $last = $state.FaultLoggedAt[$key]
+            if (-not $last -or ((Get-Date) - $last).TotalMinutes -ge 10) {
+                $state.FaultLoggedAt[$key] = Get-Date
+                $ctx.LogError($msg)
+            }
+        }.GetNewClosure()
 
         # ------------------------------------------------------------------
         # helpers
@@ -357,7 +376,12 @@
                 if ($short) {
                     foreach ($app in @($ra.apps | Where-Object { $_ -and $_.name })) {
                         $name = $app.name
-                        $mb = (@($sample | Where-Object { $_.Name -eq $name }) | Measure-Object PrivateBytes -Sum).Sum / 1MB
+                        # Summed by hand: Measure-Object -Property on nothing (an
+                        # app that isn't running) has no Sum, which strict mode
+                        # refuses to read.
+                        $mb = 0.0
+                        foreach ($s in $sample) { if ($s.Name -eq $name) { $mb += [double]$s.PrivateBytes } }
+                        $mb = $mb / 1MB
                         if (-not $mb -or $mb -lt $app.aboveMB) { continue }
                         if (-not (& $mayAsk $name)) { continue }
                         $act = $ctx.GetAppActivity($name)
@@ -485,10 +509,15 @@
             $step  = if ($ca.everySeconds) { $ca.everySeconds } else { 15 }
 
             # How hard capped processes are paging against their caps. A
-            # process just trimmed is faulting back what it uses, not paging.
+            # process just trimmed is faulting back what it uses, not paging,
+            # and one well under its ceiling is faulting because it is busy -
+            # its cap isn't what it hits. Counting those (a browser at 985 MB
+            # under a ceiling of terabytes) kept the caps "stepping back"
+            # for nothing.
             $churn = 0.0
             foreach ($id in $state.Caps.Keys) {
                 if ($state.TrimmedAt.ContainsKey($id) -and ($now - $state.TrimmedAt[$id]).TotalSeconds -lt $step) { continue }
+                if (-not $byId.ContainsKey($id) -or [double]$byId[$id].WorkingSet -lt 0.85 * [double]$state.Caps[$id]) { continue }
                 if ($rate.ContainsKey($id) -and $rate[$id] -gt 0) { $churn += $rate[$id] }
             }
 
@@ -540,6 +569,11 @@
             $grace     = if ($null -ne $ca.graceMinutes) { $ca.graceMinutes } else { 2 }
             $churnPer  = if ($ca.churnPerProcess) { [double]$ca.churnPerProcess } else { 300.0 }
             $floor     = [double]16MB
+            # No ceiling is ever set above the PC's RAM. A process that kept
+            # faulting was raised half again every pass with nothing to stop
+            # it, from megabytes to 6 trillion MB, until the number no longer
+            # fit and every tick threw (2026-12-06 19:41).
+            $ceilingMax = [math]::Max($floor, [double]$sys.TotalPhysBytes)
             $appState  = @{}   # app name -> what's happening to it, for the control panel
 
             # Background apps, by name.
@@ -592,7 +626,7 @@
                 $want = @{}
                 $needsRoom = @{}   # pid -> paging hard at its ceiling: the allowance does not hold it down
                 foreach ($id in $allow.Keys) {
-                    $l  = if ($state.Learned.ContainsKey($id)) { [double]$state.Learned[$id] } else { $allow[$id] }
+                    $l  = if ($state.Learned.ContainsKey($id)) { [math]::Min($ceilingMax, [double]$state.Learned[$id]) } else { $allow[$id] }
                     $ws = [double]$byId[$id].WorkingSet
                     # Judge only a ceiling that has held for a whole interval - the
                     # first moments after a cap moves (or a trim) always fault,
@@ -600,8 +634,13 @@
                     $held = if ($state.CapMovedAt.ContainsKey($id)) { ($now - $state.CapMovedAt[$id]).TotalSeconds } else { 0 }
                     if ($state.Caps.ContainsKey($id) -and $rate.ContainsKey($id) -and $held -ge $step) {
                         $calm = -not $state.RaisedAt.ContainsKey($id) -or ($now - $state.RaisedAt[$id]).TotalSeconds -ge 60
-                        if ($rate[$id] -ge $churnPer) {
-                            $l = [math]::Max($l, $ws) * 1.5
+                        # Room goes to a process paging AT its ceiling, half
+                        # again over what it holds. One faulting well under its
+                        # ceiling is just busy: more room changes nothing, and
+                        # raising it anyway is what ran away.
+                        $atCap = $ws -ge 0.85 * [double]$state.Caps[$id]
+                        if ($rate[$id] -ge $churnPer -and $atCap) {
+                            $l = [math]::Min($ceilingMax, [math]::Max($l, $ws * 1.5))
                             $state.RaisedAt[$id] = $now
                         } elseif ($rate[$id] -lt 20 -and $calm -and ($ws -ge 0.9 * $l -or ($ws -lt 0.5 * $l -and $held -ge 60))) {
                             $l = $l * 0.85
@@ -631,7 +670,12 @@
                 if ($budget -gt 0) {
                     $sum = [double](($want.Keys | Where-Object { -not $needsRoom.ContainsKey($_) } | ForEach-Object { $want[$_] } | Measure-Object -Sum).Sum)
                     $room = $budget - [double](($want.Keys | Where-Object { $needsRoom.ContainsKey($_) } | ForEach-Object { $want[$_] } | Measure-Object -Sum).Sum)
-                    if ($sum -gt 0 -and $sum -gt $room) { $scale = [math]::Max(0.0, $room) / $sum }
+                    # When the ones that need room take the whole budget, the
+                    # rest still share a quarter of it rather than nothing:
+                    # squeezed to the 16 MB floor, each of them pages, gets
+                    # raised in turn, and the app thrashes on the way there.
+                    $room = [math]::Max($room, $budget * 0.25)
+                    if ($sum -gt 0 -and $sum -gt $room) { $scale = $room / $sum }
                 }
                 foreach ($id in $want.Keys) {
                     if ($needsRoom.ContainsKey($id)) {
@@ -640,7 +684,7 @@
                         $l = $want[$id] * $scale
                         if ($budget -le 0) { $l = [math]::Min($allow[$id], $l) }
                     }
-                    $l = [math]::Max($floor, $l)
+                    $l = [math]::Min($ceilingMax, [math]::Max($floor, $l))
                     $state.Learned[$id] = $l
                     $wanted[$id] = [long]$l
                 }
@@ -892,14 +936,10 @@
             }.GetNewClosure())
         }
 
-        if ($cfg.triggers.onIdle.enabled) {
-            $ctx.On('system.idle', {
-                param($e)
-                if ($e.IdleSeconds -ge $cfg.triggers.onIdle.idleSeconds) {
-                    & $doTrim ('idle {0:N0}s' -f $e.IdleSeconds)
-                }
-            }.GetNewClosure())
-        }
+        # The idle trim is checked on the tick (below), not on the host's
+        # system.idle event: that fires once, at the host's own 120 s, and an
+        # idleSeconds over that (the default profile's 180) never matched it,
+        # so no idle trim ran from 2026-11-11 on.
 
         if ($cfg.triggers.onLowMemory.enabled) {
             $ctx.On('system.lowmemory', {
@@ -932,46 +972,69 @@
                         if ($fresh.leakWatch.capApps)  { $cfg.leakWatch.capApps  = $fresh.leakWatch.capApps }
                         if ($fresh.leakWatch.trimApps) { $cfg.leakWatch.trimApps = $fresh.leakWatch.trimApps }
                     }
-                    $scan = & $scanSession
+                    $scan = $null
+                    try { $scan = & $scanSession } catch { & $noteFault 'reading the process list' $_ }
                     if ($scan) {
-                        & $capPass $scan
-                        & $trimPass $scan
+                        try { & $capPass $scan } catch { & $noteFault 'cap pass' $_ }
+                        try { & $trimPass $scan } catch { & $noteFault 'trimming apps you left' $_ }
                     }
                 }
             }
 
             # Idle sweep: once you've been away idleSeconds, then every
             # everyMinutes while you stay away.
-            $wi = if ($cfg.systemWide.enabled) { $cfg.systemWide.whenIdle } else { $null }
-            if ($wi -and $wi.enabled -and $ctx.IsElevated()) {
-                $idle = $ctx.GetIdleSeconds()
-                if ($idle -lt $wi.idleSeconds) {
-                    $state.LastIdleSweepAt = [datetime]::MinValue
-                } elseif (((Get-Date) - $state.LastIdleSweepAt).TotalMinutes -ge $wi.everyMinutes) {
-                    $state.LastIdleSweepAt = Get-Date
-                    & $idleSweep $idle
+            try {
+                $wi = if ($cfg.systemWide.enabled) { $cfg.systemWide.whenIdle } else { $null }
+                if ($wi -and $wi.enabled -and $ctx.IsElevated()) {
+                    $idle = $ctx.GetIdleSeconds()
+                    if ($idle -lt $wi.idleSeconds) {
+                        $state.LastIdleSweepAt = [datetime]::MinValue
+                    } elseif (((Get-Date) - $state.LastIdleSweepAt).TotalMinutes -ge $wi.everyMinutes) {
+                        $state.LastIdleSweepAt = Get-Date
+                        & $idleSweep $idle
+                    }
                 }
-            }
+            } catch { & $noteFault 'idle sweep' $_ }
 
-            if ($lw -and $lw.enabled -and
-                ((Get-Date) - $state.LastLeakCheckAt).TotalSeconds -ge $lw.everySeconds) {
-                $state.LastLeakCheckAt = Get-Date
-                & $checkLeaks
-            }
-
-            if ($null -ne $state.BlurredAt) {
-                $elapsed = ((Get-Date) - $state.BlurredAt).TotalSeconds
-                if ($elapsed -ge $cfg.triggers.onBlur.delaySeconds) {
-                    $state.BlurredAt = $null
-                    & $doTrim ('backgrounded {0:N0}s' -f $elapsed)
+            # Idle trim of the game: once per spell away, when you've been
+            # idle idleSeconds.
+            try {
+                $oi = $cfg.triggers.onIdle
+                if ($oi -and $oi.enabled) {
+                    $idle = $ctx.GetIdleSeconds()
+                    if ($idle -lt $oi.idleSeconds) {
+                        $state.IdleArmed = $true
+                    } elseif ($state.IdleArmed) {
+                        $state.IdleArmed = $false
+                        & $doTrim ('idle {0:N0}s' -f $idle)
+                    }
                 }
-            }
+            } catch { & $noteFault 'idle trim' $_ }
+
+            try {
+                if ($lw -and $lw.enabled -and
+                    ((Get-Date) - $state.LastLeakCheckAt).TotalSeconds -ge $lw.everySeconds) {
+                    $state.LastLeakCheckAt = Get-Date
+                    & $checkLeaks
+                }
+            } catch { & $noteFault 'leak watch' $_ }
+
+            try {
+                if ($null -ne $state.BlurredAt) {
+                    $elapsed = ((Get-Date) - $state.BlurredAt).TotalSeconds
+                    if ($elapsed -ge $cfg.triggers.onBlur.delaySeconds) {
+                        $state.BlurredAt = $null
+                        & $doTrim ('backgrounded {0:N0}s' -f $elapsed)
+                    }
+                }
+            } catch { & $noteFault 'background trim' $_ }
 
             # RAM amount: fires on how much memory is in use rather than on
             # time or focus. Edge-triggered - one trim per climb past the
             # line, re-armed once the reading drops back under it - so a game
             # that genuinely needs the memory is not re-trimmed every tick it
             # stays high. cooldownSeconds bounds how often a climb can fire.
+            try {
             $ram = $cfg.triggers.onRamAmount
             if ($ram -and $ram.enabled -and $ctx.GetGamePid() -gt 0) {
                 $over   = $null
@@ -1024,14 +1087,16 @@
                     }
                 }
             }
+            } catch { & $noteFault 'RAM trigger' $_ }
 
             # Periodic sweep, adaptive. If the game pulled most of the last
             # trim straight back, it is using that memory and trimming it again
             # only makes it page - stutter - so wait twice as long next time,
             # up to maxEverySeconds, then trim once more to re-check. If what
             # was trimmed stayed out, back towards the normal interval.
+            # Last in the tick: its returns end the tick.
             $per = $cfg.triggers.periodic
-            if ($per.enabled) {
+            if ($per -and $per.enabled) {
                 if ($state.PeriodicSeconds -le 0) { $state.PeriodicSeconds = $per.everySeconds }
                 $from = if ($state.PeriodicFrom -gt $state.LastTrimAt) { $state.PeriodicFrom } else { $state.LastTrimAt }
                 if (((Get-Date) - $from).TotalSeconds -ge $state.PeriodicSeconds) {
@@ -1058,7 +1123,7 @@
                         }
                     }
                     $state.PeriodicFrom = Get-Date
-                    & $doTrim 'periodic'
+                    try { & $doTrim 'periodic' } catch { & $noteFault 'periodic trim' $_ }
                 }
             }
         }.GetNewClosure())

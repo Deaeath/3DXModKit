@@ -492,18 +492,57 @@ function Read-GovernorLog {
         try {
             if ($fs.Length -lt $State.LogPosition) { $State.LogPosition = 0 }
             [void]$fs.Seek($State.LogPosition, 'Begin')
-            $sr = New-Object IO.StreamReader($fs)
-            while (-not $sr.EndOfStream) {
-                $line = $sr.ReadLine()
-                Add-LogLine $line
-                Show-AppRestartNotice $line
+            $bytes = New-Object byte[] ($fs.Length - $State.LogPosition)
+            $read = $fs.Read($bytes, 0, $bytes.Length)
+            # Only whole lines: one the governor is still writing is read next
+            # time, not split in two (half a "restart?" line asks nothing).
+            $end = [Array]::LastIndexOf($bytes, [byte]10, [math]::Max(0, $read - 1))
+            if ($read -gt 0 -and $end -ge 0) {
+                $text = [Text.Encoding]::UTF8.GetString($bytes, 0, $end + 1).TrimStart([char]0xFEFF)
+                foreach ($line in ($text -split "`r?`n")) {
+                    Add-LogLine $line
+                    Show-AppRestartNotice $line
+                }
+                $State.LogPosition += $end + 1
             }
-            $State.LogPosition = $fs.Position
         } finally { $fs.Dispose() }
     } catch { }
 }
 
 function Update-Telemetry {
+    # The readouts and graph first, in their own try: anything they throw
+    # used to end the whole tick silently, so the governor's log stopped being
+    # read, its exit went unnoticed and updates were never checked.
+    try { Update-Readouts } catch { }
+
+    if ($State.GovernorProcess) {
+        if ($State.GovernorProcess.HasExited) {
+            $State.GovernorProcess = $null
+            $UI.BtnGovernor.Content = 'Start'
+            $UI.TxtGovState.Text = 'stopped'
+            Set-Status 'Governor exited.'
+            Update-OnboardingBanner
+        } else {
+            Read-GovernorLog
+        }
+    }
+
+    try {
+        if ((Get-Date) - $State.LastUpdateCheckAt -gt [TimeSpan]::FromHours(6)) {
+            Start-UpdateCheck
+        }
+        Receive-UpdateCheck
+        Receive-UpdateDownload
+        Receive-SetupUpdate
+    } catch { }
+    try { Receive-AppRestart } catch { }
+
+    if ($UI.Tabs.SelectedItem -eq $UI.TabCaps -and ((Get-Date) - $Script:CapsLiveAt).TotalSeconds -ge 5) {
+        try { Update-CapsLive } catch { }
+    }
+}
+
+function Update-Readouts {
     $sys = $M::GetSystemMemory()
     $game = @(Get-Process -Name '3DXChat' -ErrorAction SilentlyContinue |
               Sort-Object WorkingSet64 -Descending)
@@ -560,30 +599,6 @@ function Update-Telemetry {
     $State.History.Add([pscustomobject]@{ GameWS = $gameWS; SysFree = $sys.AvailPercent })
     while ($State.History.Count -gt 120) { $State.History.RemoveAt(0) }
     Update-Graph
-
-    if ($State.GovernorProcess) {
-        if ($State.GovernorProcess.HasExited) {
-            $State.GovernorProcess = $null
-            $UI.BtnGovernor.Content = 'Start'
-            $UI.TxtGovState.Text = 'stopped'
-            Set-Status 'Governor exited.'
-            Update-OnboardingBanner
-        } else {
-            Read-GovernorLog
-        }
-    }
-
-    if ((Get-Date) - $State.LastUpdateCheckAt -gt [TimeSpan]::FromHours(6)) {
-        Start-UpdateCheck
-    }
-    Receive-UpdateCheck
-    Receive-UpdateDownload
-    Receive-SetupUpdate
-    Receive-AppRestart
-
-    if ($UI.Tabs.SelectedItem -eq $UI.TabCaps -and ((Get-Date) - $Script:CapsLiveAt).TotalSeconds -ge 5) {
-        try { Update-CapsLive } catch { }
-    }
 }
 
 # ---------------------------------------------------------------------------
@@ -763,6 +778,7 @@ namespace ThreeDX.ModKit.Gui {
 $Script:CapRows = New-Object 'System.Collections.ObjectModel.ObservableCollection[ThreeDX.ModKit.Gui.CapRow]'
 $UI.LstCaps.ItemsSource = $Script:CapRows
 $Script:CapsLiveAt = [datetime]::MinValue
+$Script:CapsLoaded = $false
 
 function Get-CapsSettings {
     $s = Get-ModKitModSettings -ModId '3dxgc' -ProfileName ([string]$UI.CmbProfile.SelectedItem)
@@ -806,28 +822,43 @@ function Get-CapsStatus {
     } catch { return $null }
 }
 
+# One field of the governor's status, or $null. The status is the governor's
+# own JSON and not every field is always there - with caps off it is only
+# { at, enabled } - and under strict mode reading a missing field throws.
+# That throw emptied the Caps tab on its first row, and Save on the empty tab
+# then wrote every app cap and the never list away (2026-12-06 16:07).
+function Get-StatusField {
+    param($Object, [string]$Name)
+    if ($null -eq $Object) { return $null }
+    $p = $Object.PSObject.Properties[$Name]
+    if ($p) { return $p.Value }
+    return $null
+}
+
 function Set-CapRowLive {
     param($Row, $Running, $Status)
     if (-not $Running.ContainsKey($Row.App)) { $Row.UsingText = '-'; $Row.Status = 'not running'; return }
     $e = $Running[$Row.App]
     $Row.UsingText = '{0:N0} MB' -f ($e.WS / 1MB)
-    $s = $null
-    if ($Status -and $Status.apps -and $Status.apps.PSObject.Properties[$Row.App]) { $s = $Status.apps.($Row.App) }
+    $s = Get-StatusField (Get-StatusField $Status 'apps') $Row.App
+    $sFaults = [double](Get-StatusField $s 'faults')
+    $sState  = [string](Get-StatusField $s 'state')
     $Row.Status = if ($e.Capped -gt 0) {
                       # Paging under its cap gets room; paging at the whole cap
                       # you set is that cap being too small for what it does.
                       $limit = 0.0
-                      if ([double]::TryParse([string]$Row.CapMB, [ref]$limit) -and $Status -and $Status.factor) { $limit *= $Status.factor }
-                      $f = if (-not $s -or $s.faults -lt 300) { '' }
-                           elseif ($limit -gt 0 -and $e.Cap / 1MB -ge 0.9 * $limit) { ' - paging {0:N0}/s at your cap: raise it to stop that' -f $s.faults }
-                           else { ' - paging {0:N0}/s, getting room' -f $s.faults }
+                      $factor = Get-StatusField $Status 'factor'
+                      if ([double]::TryParse([string]$Row.CapMB, [ref]$limit) -and $factor) { $limit *= [double]$factor }
+                      $f = if (-not $s -or $sFaults -lt 300) { '' }
+                           elseif ($limit -gt 0 -and $e.Cap / 1MB -ge 0.9 * $limit) { ' - paging {0:N0}/s at your cap: raise it to stop that' -f $sFaults }
+                           else { ' - paging {0:N0}/s, getting room' -f $sFaults }
                       'capped at {0:N0} MB{1}' -f ($e.Cap / 1MB), $f
                   }
                   elseif ($Row.Never) { 'never capped' }
-                  elseif ($s -and $s.state -eq 'front') { 'in front - not capped while you use it' }
-                  elseif ($s -and $s.state -like 'waiting:*') { 'just left - capped in {0} s' -f ($s.state -split ':')[1] }
-                  elseif ($s -and $s.state -eq 'spared') { 'on a call or playing sound - spared' }
-                  elseif ($s -and $s.state -eq 'under') { 'under the "any other app" line - not capped' }
+                  elseif ($sState -eq 'front') { 'in front - not capped while you use it' }
+                  elseif ($sState -like 'waiting:*') { 'just left - capped in {0} s' -f ($sState -split ':')[1] }
+                  elseif ($sState -eq 'spared') { 'on a call or playing sound - spared' }
+                  elseif ($sState -eq 'under') { 'under the "any other app" line - not capped' }
                   elseif (-not $Status) { 'not capped (the governor isn''t running)' }
                   else { 'not capped' }
 }
@@ -838,13 +869,16 @@ function Update-CapsSummary {
     $capped = @($Running.Values | Where-Object { $_.Capped -gt 0 })
     $line = "Free now: {0} of {1} GB. {2} app(s) capped, held to {3:N0} MB between them." -f `
         $sys.AvailPhysGB, $sys.TotalPhysGB, $capped.Count, (($capped | Measure-Object Cap -Sum).Sum / 1MB)
-    if ($Status -and $Status.enabled -and $Status.targetGB -gt 0) {
-        $line += if ($Status.holding) {
-            " Free RAM is under your {0} GB target, but squeezing further frees nothing - what's left is in use (the game, Windows, drivers, apps' active memory). Caps are holding at {1:P0} of their allowance." -f $Status.targetGB, $Status.factor
-        } elseif ($Status.factor -lt 1) {
-            " Caps are squeezed to {0:P0} of their allowance to keep {1} GB free." -f $Status.factor, $Status.targetGB
+    $targetGB = [double](Get-StatusField $Status 'targetGB')
+    $factor   = Get-StatusField $Status 'factor'
+    $factor   = if ($null -ne $factor) { [double]$factor } else { 1.0 }
+    if ((Get-StatusField $Status 'enabled') -and $targetGB -gt 0) {
+        $line += if (Get-StatusField $Status 'holding') {
+            " Free RAM is under your {0} GB target, but squeezing further frees nothing - what's left is in use (the game, Windows, drivers, apps' active memory). Caps are holding at {1:P0} of their allowance." -f $targetGB, $factor
+        } elseif ($factor -lt 1) {
+            " Caps are squeezed to {0:P0} of their allowance to keep {1} GB free." -f $factor, $targetGB
         } else {
-            " Above your {0} GB target - caps at their full allowance." -f $Status.targetGB
+            " Above your {0} GB target - caps at their full allowance." -f $targetGB
         }
     }
     $line += " Each app's cap settles at what it actually uses: one paging hard against its cap gets room (squeezing it frees nothing), one sitting quietly gets pushed lower. Apps you've left are also trimmed, so what they aren't using goes back to free RAM at once, and they're trimmed again as they grow. The app in front (and everything it started), the game, 3dxGC and Windows' display, input and audio pieces are never capped or trimmed."
@@ -853,6 +887,9 @@ function Update-CapsSummary {
 
 # Rebuild the tab: settings, plus every app over 100 MB that's running now.
 function Update-CapsTab {
+    # Save writes the whole table back, so it is allowed only once the table
+    # finished loading - a half-built one would save its missing rows away.
+    $Script:CapsLoaded = $false
     $ca = Get-CapsSettings
     $UI.ChkCapsOn.IsChecked     = [bool]$ca.enabled
     $UI.TxtKeepFree.Text        = if ($ca.keepFreeGB -gt 0) { [string]$ca.keepFreeGB }
@@ -879,10 +916,13 @@ function Update-CapsTab {
         $row.Display = Get-FriendlyName $n
         $row.CapMB   = if ($caps.ContainsKey($n)) { $caps[$n] } else { '' }
         $row.Never   = $never -contains $n
-        Set-CapRowLive $row $running $status
+        # Added before its live columns: a row whose status can't be read
+        # still shows (and saves) its cap and never setting.
         $Script:CapRows.Add($row)
+        try { Set-CapRowLive $row $running $status } catch { $row.Status = '-' }
     }
-    Update-CapsSummary $running $status
+    $Script:CapsLoaded = $true
+    try { Update-CapsSummary $running $status } catch { }
     $Script:CapsLiveAt = Get-Date
 }
 
@@ -891,12 +931,17 @@ function Update-CapsLive {
     $ca = Get-CapsSettings
     $running = Get-CapsRunning @($ca.protect | Where-Object { $_ })
     $status = Get-CapsStatus
-    foreach ($row in $Script:CapRows) { Set-CapRowLive $row $running $status }
+    foreach ($row in $Script:CapRows) { try { Set-CapRowLive $row $running $status } catch { } }
     Update-CapsSummary $running $status
     $Script:CapsLiveAt = Get-Date
 }
 
 function Save-CapsTab {
+    if (-not $Script:CapsLoaded) {
+        $UI.TxtCapsSaved.Text = ''
+        Set-Status "The Caps tab didn't finish loading, so nothing was saved - press Refresh, then Save." $Colours.Warn
+        return
+    }
     $keep = 0.0
     if (-not [double]::TryParse($UI.TxtKeepFree.Text, [ref]$keep) -or $keep -lt 0 -or $keep -gt $M::GetSystemMemory().TotalPhysGB) {
         $UI.TxtCapsSaved.Text = ''; Set-Status "Keep free must be a number of GB between 0 and your RAM." $Colours.Warn; return

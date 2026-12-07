@@ -517,8 +517,12 @@ function New-ModKitContext {
             # Every process in your desktop session - id, parent, name, working
             # set, fault count - from one kernel call. What capping chooses
             # from; services in session 0 are never touched.
-            $session = (Get-Process -Id $PID).SessionId
-            return @([ThreeDX.ModKit.Native.MemOps]::GetProcessList() | Where-Object { $_.SessionId -eq $session })
+            # Empty when the list can't be read (it needs a few MB, which a PC
+            # out of memory may not have) - the pass is skipped, not thrown.
+            try {
+                $session = (Get-Process -Id $PID).SessionId
+                return @([ThreeDX.ModKit.Native.MemOps]::GetProcessList() | Where-Object { $_.SessionId -eq $session })
+            } catch { return @() }
         }
     }
 
@@ -712,6 +716,11 @@ function Start-ModKitLoop {
         while ($h.Running) {
             $h.Tick = $h.Tick + 1
 
+            # A tick that throws outside a handler (Publish already catches
+            # those) is logged and the loop goes on: ending it here would end
+            # the governor and leave every cap it set in place.
+            try {
+
             # --- game presence -------------------------------------------
             # Several processes can share the name (helpers, crash handlers,
             # a second client). The one worth governing is the one actually
@@ -723,15 +732,21 @@ function Start-ModKitLoop {
             if ($proc.Count -gt 0) { $curPid = $proc[0].Id }
             $h.GamePid = $curPid
 
-            if ($curPid -ne 0 -and $prevPid -eq 0) {
-                $log.Info('host', "game detected (pid $curPid)")
-                $bus.Publish('game.started', @{ Pid = $curPid; Process = $proc[0] }, $log)
-            } elseif ($curPid -eq 0 -and $prevPid -ne 0) {
+            # A game that restarted between two ticks has a new pid: that is
+            # an exit and a start, not the same game carrying on.
+            if ($prevPid -ne 0 -and $curPid -ne $prevPid) {
                 $log.Info('host', "game exited (pid $prevPid)")
                 $bus.Publish('game.stopped', @{ Pid = $prevPid }, $log)
                 $prevForeground = $false
                 $prevMinimized  = $false
             }
+            if ($curPid -ne 0 -and $curPid -ne $prevPid) {
+                $log.Info('host', "game detected (pid $curPid)")
+                $bus.Publish('game.started', @{ Pid = $curPid; Process = $proc[0] }, $log)
+            }
+            # Recorded at once, so a later failure in this tick can't repeat
+            # the start or the exit on every tick after it.
+            $prevPid = $curPid
 
             # --- focus / minimise ----------------------------------------
             if ($curPid -ne 0) {
@@ -782,6 +797,9 @@ function Start-ModKitLoop {
             }, $log)
 
             $prevPid = $curPid
+            } catch {
+                $log.Error('host', "tick $($h.Tick) failed: $($_.Exception.Message)")
+            }
             Start-Sleep -Seconds $TickSeconds
         }
     } finally {
