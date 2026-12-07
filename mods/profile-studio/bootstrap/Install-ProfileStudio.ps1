@@ -73,7 +73,7 @@ Write-Host "Checksum OK ($actual)." -ForegroundColor Green
 
 if (-not $Yes) {
     $what = if ($installed) { "update from $installed to $version" } else { "install $version" }
-    $answer = Read-Host "3DX Profile Studio: ${what} in $dir? [y/N]"
+    $answer = Read-Host "3DX Profile Studio: ${what} in ${dir}? [y/N]"
     if ($answer -notmatch '^(y|yes)$') { Write-Host 'Cancelled.'; return }
 }
 

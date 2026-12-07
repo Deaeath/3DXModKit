@@ -77,6 +77,25 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::ExtractToDirectory($archive, $stageParent)
 Remove-Item -LiteralPath $archive
 
+# --- check --------------------------------------------------------------------
+# PowerShell allows '?' in a variable name, so "in $dir?" reads a variable
+# named 'dir?', which strict mode refuses to read. That stopped the Profile
+# Studio and World Editor installers at their prompt and the GUI's restart
+# cards before they showed. ${dir}? is right; $? alone is the status variable.
+$stageFull = (Get-Item -LiteralPath $stage).FullName
+$bad = foreach ($file in Get-ChildItem -LiteralPath $stage -Recurse -Include *.ps1, *.psm1) {
+    $ast = [Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$null)
+    $ast.FindAll({
+        param($n)
+        $n -is [Management.Automation.Language.VariableExpressionAst] -and
+        $n.VariablePath.UserPath -ne '?' -and $n.VariablePath.UserPath.Contains('?') -and
+        -not $n.Extent.Text.StartsWith('${')
+    }, $true) | ForEach-Object {
+        '{0}:{1}  {2}' -f $file.FullName.Substring($stageFull.Length + 1), $_.Extent.StartLineNumber, $_.Extent.Text
+    }
+}
+if ($bad) { throw "Strict mode reads `$name? as a variable named 'name?' - write `${name}? instead:`n$($bad -join "`n")" }
+
 # --- 3dxGC.exe ----------------------------------------------------------------
 $versionCs = Join-Path $stageParent 'Version.cs'
 @"

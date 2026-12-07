@@ -436,12 +436,12 @@ function Show-AppRestartNotice {
     if ($Line -match '\[3dxgc\] (\S+) has grown to (.+? MB) - asking whether to restart it') {
         $app = $matches[1]; $size = $matches[2]; $nice = Get-FriendlyName $app
         $extra = if ($app -ieq 'explorer') { ' Your taskbar blinks and open folders come back.' } else { '' }
-        Show-PromptCard "Restart $nice?" `
+        Show-PromptCard "Restart ${nice}?" `
             "$nice has grown to $size and your PC is short on memory. Restarting it gives that back.$extra Not now: ask again in 3 days." `
             @{ Kind = 'restart-app'; Name = $app; Size = $size }
     } elseif ($Line -match '\[3dxgc\] (\S+) service is leaking \((.+?) handles\) - asking whether to restart it') {
         $svc = $matches[1]; $handles = $matches[2]; $nice = Get-FriendlyName $svc
-        Show-PromptCard "Restart $nice?" `
+        Show-PromptCard "Restart ${nice}?" `
             "$nice's background service is leaking - it holds $handles handles. Restarting it fixes that (Windows asks for administrator). Not now: ask again in 3 days." `
             @{ Kind = 'restart-service'; Name = $svc; Size = "$handles handles" }
     }
@@ -867,8 +867,17 @@ function Update-CapsSummary {
     param($Running, $Status)
     $sys = $M::GetSystemMemory()
     $capped = @($Running.Values | Where-Object { $_.Capped -gt 0 })
+    # Add it up by hand rather than with Measure-Object. Given an EMPTY pipeline Measure-Object
+    # emits no object at all, so .Sum reads a property off nothing, and this file runs under
+    # Set-StrictMode -Version Latest (top of the file), where that is a terminating error:
+    # "The property 'Sum' cannot be found on this object. Verify that the property exists."
+    # Nothing capped is the panel's NORMAL state -- an app that is "waiting:" (just left, capped in
+    # N s) or "under" the any-other-app line is not capped yet -- so the summary line destroyed
+    # itself exactly when there was nothing to report. Seen 2026-12-06 with every CAP cell blank.
+    $cappedBytes = 0.0
+    foreach ($c in $capped) { $cappedBytes += [double]$c.Cap }
     $line = "Free now: {0} of {1} GB. {2} app(s) capped, held to {3:N0} MB between them." -f `
-        $sys.AvailPhysGB, $sys.TotalPhysGB, $capped.Count, (($capped | Measure-Object Cap -Sum).Sum / 1MB)
+        $sys.AvailPhysGB, $sys.TotalPhysGB, $capped.Count, ($cappedBytes / 1MB)
     $targetGB = [double](Get-StatusField $Status 'targetGB')
     $factor   = Get-StatusField $Status 'factor'
     $factor   = if ($null -ne $factor) { [double]$factor } else { 1.0 }
@@ -1435,7 +1444,17 @@ $miEmpty.Add_Click({
     if ($bad.Count -eq $results.Count) {
         $msg = 'Needs Administrator'
     } else {
-        $total = ($results | Measure-Object -Property BytesFreed -Sum).Sum / 1MB
+        # Same strict-mode trap as Update-CapsSummary above: Measure-Object emits nothing for an
+        # empty pipeline and .Sum on nothing throws. The property test is by PSObject rather than
+        # a plain $r.BytesFreed, because reading a missing property is itself an error under
+        # Set-StrictMode -Version Latest.
+        $freedBytes = 0.0
+        foreach ($r in $results) {
+            if ($r -and $r.PSObject.Properties['BytesFreed'] -and $null -ne $r.BytesFreed) {
+                $freedBytes += [double]$r.BytesFreed
+            }
+        }
+        $total = $freedBytes / 1MB
         $msg = "Freed $([math]::Round($total,0)) MB"
     }
     Show-Notice 3000 '3dxGC' $msg
